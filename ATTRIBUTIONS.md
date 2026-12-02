@@ -48,8 +48,6 @@ Licences below were read from the installed packages where available.
 | [HTTPX](https://www.python-httpx.org) | BSD-3-Clause |
 | [psycopg2](https://www.psycopg.org) | LGPL-3.0-or-later |
 | [earthaccess](https://github.com/nsidc/earthaccess) | MIT |
-| [Rich](https://github.com/Textualize/rich) | MIT |
-| [questionary](https://github.com/tmbo/questionary) | MIT |
 | [pytest](https://pytest.org) | MIT |
 
 ### Infrastructure and tools

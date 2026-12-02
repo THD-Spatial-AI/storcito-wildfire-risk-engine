@@ -17,8 +17,6 @@ dependencies:
   - matplotlib
   - scipy
   - netcdf4
-  - rich
-  - questionary
   - fastapi
   - uvicorn
   - gunicorn
