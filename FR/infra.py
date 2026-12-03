@@ -1,8 +1,5 @@
 import os
 os.environ['GDAL_DATA'] = r'C:\Users\alvar\anaconda3\envs\storcito\Library\share\gdal'
-import sys
-import time
-import pandas as pd
 import geopandas as gpd
 import matplotlib.pyplot as plt
 import numpy as np
@@ -17,7 +14,6 @@ from shapely.geometry.base import BaseGeometry
 from FR.aoi import reproject_geometry
 from FR.processing_log import log_array_stats, log_event, logged_step
 
-PUBLISHED_ROAD_DISTANCE_BOUNDS_M = (300, 600, 900, 1200)
 REGIONAL_ROAD_DISTANCE_BOUNDS_M = (250, 500, 750, 1000, 1250)
 
 
@@ -34,21 +30,6 @@ def classify_road_distance_risk(
         result[np.asarray(distance_m) <= radius] = risk
     return result
 
-# sys.path.append(r'..\geo_auxy')
-
-def _create_risk_rings(geometry: BaseGeometry, radii: list[int], risks: list[int]) -> gpd.GeoDataFrame:
-    """Crea anillos concéntricos de riesgo alrededor de geometría. Args: geometry: Geometría unificada (buffer inicial) radii: Lista de radios para los buffers en metros risks: Lista de valores de riesgo correspondientes Returns: GeoDataFrame con geometría de anillos y valores de riesgo"""
-    buffers = [geometry.buffer(r) for r in radii]
-    anillos_data = []
-    
-    for i, (buff, risk) in enumerate(zip(buffers, risks)):
-        # Primer anillo es el buffer completo, resto son diferencias
-        anillo = buff if i == 0 else buff.difference(buffers[i-1])
-        
-        if not anillo.is_empty:
-            anillos_data.append({'geometry': anillo, 'risk': risk})
-    
-    return gpd.GeoDataFrame(anillos_data)
 
 @logged_step("ROADS", "classify-road-distance")
 def infrastructure(input_infra: str|Path,
@@ -64,12 +45,7 @@ def infrastructure(input_infra: str|Path,
                    risk_profile: str = "regional",
                    radii_m: list[int] | None = None,
                    use_reference_grid: bool | None = None) -> npt.NDArray:
-    """Classify distance to roads on the reference grid.
-
-    Regional mode uses the original STORCITO 250 m bands through 1250 m,
-    with scores 5/4/3/2/1 and a zero road contribution beyond 1250 m.
-    Finca mode retains the legacy parcel-scale buffers.
-    """
+    """Classify distance to roads on the reference grid."""
     
     # Validar y convertir paths
 
@@ -195,7 +171,6 @@ def infrastructure(input_infra: str|Path,
         save_file(raster_data, input_infra.stem, output_folder, meta_info, 'INFRA Risk_Map',extensions=['tif','png'] ,fig=fig1, meta_intact=True)
     
     return raster_data
-
 
 
 if __name__=='__main__':

@@ -1,11 +1,4 @@
-"""Wildfire analysis-domain masks derived from CORINE land cover.
-
-The AHP model estimates ignition/susceptibility in its analysis domain.  It
-does not make roofs, paved infrastructure, open water, or other physically
-non-burnable surfaces combustible.  This module creates a separate mask for
-those surfaces so the anthropogenic predictors can still increase risk in
-nearby vegetation without painting risk directly over known non-burnable land.
-"""
+"""Wildfire analysis-domain masks derived from CORINE land cover."""
 from __future__ import annotations
 
 import os
@@ -23,14 +16,6 @@ from FR.processing_log import log_array_stats, log_event, logged_step
 
 
 # Conservative CLC2018 level-3 fallback for the 1:100,000 vector product.
-# These polygons are dominated by sealed urban core, port/mineral surfaces,
-# bare rock, snow/ice, salines/intertidal ground, or water. Mixed classes stay
-# eligible: notably 112 (houses plus gardens), 121 (industrial plus green or
-# unsealed land), 122 (roads/rail plus vegetated verges), 124 (airports plus
-# grass), 132 (waste plus vegetation), 133 (construction/vegetated transition),
-# and 331 (sand/dunes plus grass or shrubs). CLC cannot provide building- or
-# road-footprint precision; that requires CLC+, cadastral, GHSL, or equivalent
-# high-resolution surface data.
 DEFAULT_NON_BURNABLE_CLC_CODES = frozenset(
     {
         111,  # continuous urban fabric
@@ -49,9 +34,7 @@ DEFAULT_NON_BURNABLE_CLC_CODES = frozenset(
 )
 MIXED_CLC_CODES_RETAINED = frozenset({112, 121, 122, 124, 132, 133, 331})
 
-# Official CLC+ Backbone raster nomenclature: 1 Sealed, 10 Water, 11 Snow/ice,
-# and 253 Coastal seawater buffer.  Classes 2-8 are vegetated; class 9 may be
-# sparsely vegetated and therefore is not asserted to be non-burnable.
+# Official CLC+ Backbone raster nomenclature: 1 Sealed, 10 Water, 11 Snow/ice, and 253 Coastal seawater buffer.
 NON_BURNABLE_CLCPLUS_CODES = frozenset({1, 10, 11, 253})
 VALID_CLCPLUS_CODES = frozenset({*range(1, 12), 253})
 CLCPLUS_CLASSIFICATION_REFERENCE = (
@@ -66,11 +49,7 @@ CLC_FALLBACK_POLICY = "conservative-dominant-non-fuel-polygons-v2"
 
 
 def non_burnable_clc_codes() -> frozenset[int]:
-    """Return the configured CLC exclusion set.
-
-    ``FFRM_NON_BURNABLE_CLC_CODES`` is an auditable comma-separated override.
-    An empty value intentionally selects no exclusions.
-    """
+    """Return the configured CLC exclusion set."""
 
     raw = os.environ.get("FFRM_NON_BURNABLE_CLC_CODES")
     if raw is None:
@@ -88,31 +67,6 @@ def non_burnable_clc_codes() -> frozenset[int]:
     return codes
 
 
-def classify_wildfire_domain(
-    clc_codes: np.ndarray,
-    *,
-    excluded_codes: frozenset[int] | set[int] | None = None,
-) -> np.ndarray:
-    """Return 1 for eligible cells and 0 for configured CLC non-fuel cells.
-
-    Unknown and missing classes stay eligible.  Excluding an uncertain class
-    would incorrectly assert that it cannot burn; the reference/AOI mask is
-    applied separately when the raster is built.
-    """
-
-    excluded = (
-        non_burnable_clc_codes() if excluded_codes is None else excluded_codes
-    )
-    values = np.asarray(clc_codes)
-    result = np.ones(values.shape, dtype="uint8")
-    finite = np.isfinite(values)
-    integer_codes = np.zeros(values.shape, dtype="int32")
-    integer_codes[finite] = values[finite].astype("int32")
-    known_non_burnable = finite & np.isin(integer_codes, tuple(sorted(excluded)))
-    result[known_non_burnable] = 0
-    return result
-
-
 @logged_step("LANDCOVER_MASK", "exclude-configured-non-fuel-surfaces")
 def build_wildfire_domain_mask(
     clc_path: str | Path,
@@ -122,15 +76,7 @@ def build_wildfire_domain_mask(
     clcplus_path: str | Path | None = None,
     excluded_codes: frozenset[int] | set[int] | None = None,
 ) -> Path:
-    """Rasterize configured non-fuel CLC polygons on the output grid.
-
-    CLC+ Backbone 2023 is preferred when supplied because its 10 m ``Sealed``
-    class separates built surfaces from nearby vegetation.  CORINE CLC2018
-    polygons provide the fallback where CLC+ is unavailable.  The resulting
-    byte raster uses 1 for wildfire-eligible cells and 0 for known
-    non-fuel or out-of-domain cells.  It is a post-AHP eligibility mask,
-    not an additional weighted predictor.
-    """
+    """Rasterize configured non-fuel CLC polygons on the output grid."""
 
     clc_path = Path(clc_path)
     reference_path = Path(reference_path)
