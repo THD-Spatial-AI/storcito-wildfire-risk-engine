@@ -1,10 +1,7 @@
 import rasterio
 from rasterio.mask import mask
 import os
-import fiona
-from shapely.geometry import shape, mapping
-from shapely.ops import unary_union
-from shapely.geometry import Polygon
+from shapely.geometry import mapping
 import geopandas as gpd
 from pathlib import Path
 from FR.processing_log import log_event, logged_step, processing_step
@@ -34,7 +31,7 @@ def cropped(input_folder, output_folder, infra_layer, distance):
         print(f"Buffered mask created: {output_buffered_shapefile}")
 
     def crop_tiff_with_mask(input_tiff, output_tiff, mask_shapefile):
-        """Crop a TIFF file based on a mask (shapefile). If the CRS do not match, reproject the shapefile automatically. :param input_tiff: Path to the input TIFF file. :param output_tiff: Path where the cropped TIFF will be saved. :param mask_shapefile: Path to the shapefile used for cropping."""
+        """Crop a TIFF file based on a mask (shapefile)."""
         with rasterio.open(input_tiff) as src:
             raster_crs = src.crs
             
