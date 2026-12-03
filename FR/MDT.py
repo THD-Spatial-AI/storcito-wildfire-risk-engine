@@ -1,4 +1,3 @@
-import os
 import rasterio
 
 import numpy as np
@@ -34,7 +33,7 @@ def classify_elevation_risk(elevation: np.ndarray) -> np.ndarray:
 def mdt(ruta_mdt,output_folder:str|Path=Path('data/OUTPUT'),
         export_image=False,
         show_plots=True) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Calculate terrain risk layers from Digital Elevation Model (DEM). Derives three risk layers from DEM: elevation (MDT), slope, and aspect. Each layer is reclassified into fire risk categories (1-5). Args: ruta_mdt: Path to the DEM/DTM raster file output_folder: Output directory for results. Defaults to 'OUTPUT' export_image: Whether to save results as GeoTIFF/PNG. Defaults to False show_plots: Whether to display matplotlib plots. Defaults to True Returns: Tuple of (mdt_risk, slope_risk, aspect_risk) arrays with values 1-5"""
+    """Calculate terrain risk layers from Digital Elevation Model (DEM)."""
     
     log_event("TERRAIN", "INPUT", dtm=ruta_mdt, output=output_folder)
     output_folder = Path(output_folder)
@@ -52,8 +51,7 @@ def mdt(ruta_mdt,output_folder:str|Path=Path('data/OUTPUT'),
     slope = slope_ds.ReadAsArray().astype('float32')
     aspect = aspect_ds.ReadAsArray().astype('float32')
 
-    # Flat aspect is explicitly zero; derivative nodata must remain missing,
-    # including valid elevation cells whose neighbours are unavailable.
+    # Flat aspect is explicitly zero; derivative nodata must remain missing, including valid elevation cells whose neighbours are unavailable.
     slope_valid = np.isfinite(mdt) & np.isfinite(slope) & (slope >= 0)
     aspect_valid = slope_valid & np.isfinite(aspect) & (aspect >= 0)
     slope[~slope_valid] = np.nan
