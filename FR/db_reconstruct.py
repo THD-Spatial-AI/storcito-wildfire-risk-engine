@@ -1,9 +1,10 @@
-"""Reconstruct engine input files from the PostGIS database. The risk engines in ``app/engines/`` read a fixed ``INPUT/`` tree of GeoTIFFs and shapefiles. This module materialises that tree, per request, from the PostGIS tables that were loaded with raster2pgsql / ogr2ogr, optionally clipping every dataset to a request boundary. Postgres is reached through GDAL/OGR's built-in PG drivers (which use libpq directly) because the conda environment ships no Python Postgres driver. The ``gdalwarp`` / ``gdal_translate`` / ``ogr2ogr`` CLIs are used for robustness and parity with how the data was loaded."""
+"""Reconstruct engine input files from the PostGIS database."""
 from __future__ import annotations
 
 import json
 import math
 import os
+import re
 import subprocess
 import tempfile
 from datetime import date, timedelta
@@ -16,7 +17,7 @@ from FR.processing_log import log_event, logged_step, processing_step
 
 
 def _pg_connect():
-    """psycopg2 connection to the gis DB, built from the same PG* params used for the GDAL/OGR exports. Used to fetch the blob-stored FWI / HIST scene files."""
+    """psycopg2 connection to the gis DB, built from the same PG* params used for the GDAL/OGR exports."""
     import psycopg2
 
     p = _pg_params()
@@ -71,7 +72,7 @@ def _gdal_raster_dsn(table: str, *, schema: str = "public", where: str | None = 
 
 # --------------------------------------------------------------------------- Cutline helper ---------------------------------------------------------------------------
 def _write_cutline(geometry: BaseGeometry, crs: str, dest_dir: Path) -> Path:
-    """Write a clip geometry to a GeoJSON file usable as a gdal/ogr cutline. No explicit ``crs`` member is written: GeoJSON implies WGS84 (lon/lat), which OGR reads as the layer SRS, so gdalwarp/ogr2ogr reproject the cutline to each dataset's CRS automatically. ``clip_geom`` is therefore expected in WGS84."""
+    """Write a clip geometry to a GeoJSON file usable as a gdal/ogr cutline."""
     if crs not in ("EPSG:4326", "EPSG:CRS84", "OGC:CRS84"):
         raise ValueError(
             f"Cutline geometry must be WGS84 (got {crs}); reproject before clipping."
@@ -112,11 +113,7 @@ def export_raster_table(
     src_nodata: float | int | None = None,
     dst_nodata: float | int | None = None,
 ) -> Path:
-    """Export a PostGIS raster table to a clipped/reprojected GeoTIFF.
-
-    ``target_resolution_m`` is applied in the target CRS and is intended only
-    for projected metric outputs.
-    """
+    """Export a PostGIS raster table to a clipped/reprojected GeoTIFF."""
     dest_tif = Path(dest_tif)
     dest_tif.parent.mkdir(parents=True, exist_ok=True)
     src = _gdal_raster_dsn(table)
@@ -227,58 +224,6 @@ def _common_ts_dates(
             f"maximum allowed is {max_age_days}"
         )
     return [capture.isoformat() for capture in fresh]
-
-
-def _common_ts_date(
-    ts_tables: tuple[str, ...], target_date, *, max_age_days: int
-) -> str:
-    """Newest date present in every supplied time-series table."""
-    return _common_ts_dates(
-        ts_tables, target_date, max_age_days=max_age_days
-    )[0]
-
-
-
-def _composite_newest_valid(
-    primary_bytes: bytes,
-    older: list[bytes],
-    *,
-    return_used: bool = False,
-) -> bytes | tuple[bytes, list[int]]:
-    """Fill invalid pixels of the primary raster from older ones (newest first). All inputs share the ts table's native grid (same fetch pipeline), so a straight array overlay is exact. Falls back to the primary bytes on any library/shape mismatch."""
-    try:
-        import io as _io
-
-        import numpy as np
-        import rasterio
-
-        with rasterio.open(_io.BytesIO(primary_bytes)) as src:
-            base = src.read(1).astype("float64")
-            profile = src.profile
-        invalid = ~np.isfinite(base) | (base <= 0)
-        used_fillers: list[int] = []
-        for index, blob in enumerate(older):
-            if not invalid.any():
-                break
-            with rasterio.open(_io.BytesIO(blob)) as src:
-                cand = src.read(1).astype("float64")
-            if cand.shape != base.shape:
-                continue
-            usable = invalid & np.isfinite(cand) & (cand > 0)
-            if np.any(usable):
-                used_fillers.append(index)
-            base[usable] = cand[usable]
-            invalid &= ~usable
-        buf = _io.BytesIO()
-        profile.update(driver="GTiff")
-        with rasterio.open(buf, "w", **profile) as dst:
-            dst.write(base.astype(profile.get("dtype", "float32")), 1)
-        result = buf.getvalue()
-        return (result, used_fillers) if return_used else result
-    except Exception:
-        return (primary_bytes, []) if return_used else primary_bytes
-
-
 
 
 def _composite_files_newest_valid(primary: Path, fillers: list) -> list:
@@ -452,7 +397,7 @@ def _composite_spectral_group_newest_valid(
 
 
 def _export_capture_to_file(ts_table: str, capture_date, dest: Path) -> Path:
-    """Stream one capture_date of a *_ts table to a GeoTIFF via gdalwarp. The PostGISRaster driver reads tiles windowed, so raster size is not limited by PostgreSQL's 1 GB single-value allocation cap (which ST_AsGDALRaster on a unioned large raster breaches)."""
+    """Stream one capture_date of a *_ts table to a GeoTIFF via gdalwarp."""
     src = _gdal_raster_dsn(ts_table, where=f"capture_date = \\'{capture_date}\\'")
     _run([
         "gdalwarp", "-of", "GTiff",
@@ -464,7 +409,6 @@ def _export_capture_to_file(ts_table: str, capture_date, dest: Path) -> Path:
 
 def export_ts_raster(
     ts_table: str,
-    current_table: str,
     target_date,
     dest_tif: str | Path,
     *,
@@ -476,7 +420,7 @@ def export_ts_raster(
     max_age_days: int | None = None,
     fallback_capture_dates: Iterable[str] | None = None,
 ) -> tuple[Path, str]:
-    """Export the raster matching the assessment date from a *_ts time series. Returns (path, capture_date_used). Future or excessively stale captures are never substituted."""
+    """Export the raster matching the assessment date from a *_ts time series."""
     dest_tif = Path(dest_tif)
     capture_date = capture_date or _ts_date_for(
         ts_table, target_date, max_age_days=max_age_days
@@ -515,7 +459,7 @@ def export_ts_raster(
     try:
         _export_capture_to_file(ts_table, capture_date, tmp)
         if filler_dates:
-            # Per-pixel composite within the freshness window: fill invalid pixels from older captures the gate already permits, newest valid value wins. File-based, so raster size is unbounded.
+            # Per-pixel composite within the freshness window: fill invalid pixels from older captures the gate already permits, newest valid value wins.
             used = _composite_files_newest_valid(
                 tmp, [(d, ts_table) for d in filler_dates]
             )
@@ -572,7 +516,7 @@ def export_common_ts_rasters(
     target_srs: str | None = None,
     resampling: str = "bilinear",
 ) -> tuple[dict[str, Path], str]:
-    """Export synchronized bands from the newest usable common capture. A region-wide Sentinel mosaic can be structurally complete while a cloudy acquisition contains only nodata inside a small AOI. Trying common capture dates as a group keeps B4/B8/B11 synchronized and avoids producing blank NDVI/NDMI layers from such a window."""
+    """Export synchronized bands from the newest usable common capture."""
     if not layers:
         raise ValueError("at least one time-series raster is required")
     candidates = _common_ts_dates(
@@ -598,7 +542,6 @@ def export_common_ts_rasters(
         for name, ts_table, dest in layers:
             export_ts_raster(
                 ts_table,
-                name,
                 target_date,
                 dest,
                 clip_geom=clip_geom,
@@ -679,7 +622,7 @@ def export_vector_table(
     t_srs: str | None = None,
     select_sql: str | None = None,
 ) -> Path:
-    """Export a PostGIS vector table to an ESRI Shapefile, optionally clipped. ``select_sql`` is an optional OGR SQL statement (must include the ``geom`` column) used instead of the whole table -- e.g. to re-alias columns to the casing the engine expects, since PostgreSQL lowercases identifiers on import."""
+    """Export a PostGIS vector table to an ESRI Shapefile, optionally clipped."""
     dest_shp = Path(dest_shp)
     dest_shp.parent.mkdir(parents=True, exist_ok=True)
     src = _ogr_dsn()
@@ -719,7 +662,7 @@ def reconstruct_fwi(
     *,
     score_start=None,
 ) -> list[Path]:
-    """Provide the date-selected FWI NetCDF files (all dates <= target) into ``dest_fwi_dir`` from the `fwi_files` blob table. FWI is not round-tripped as PostGIS rasters: the engine reads multi-variable WRF NetCDF via netCDF4 and accumulates indices sequentially, so the original bytes are stored verbatim. Files are cached on disk (written once) and then hardlinked into each job dir -- instant and with no extra disk per request."""
+    """Provide the date-selected FWI NetCDF files (all dates <= target) into ``dest_fwi_dir`` from the `fwi_files` blob table."""
     dest_fwi_dir = Path(dest_fwi_dir)
     dest_fwi_dir.mkdir(parents=True, exist_ok=True)
     _FWI_CACHE_DIR.mkdir(parents=True, exist_ok=True)
@@ -808,7 +751,7 @@ def reconstruct_fwi(
 
 
 def available_fwi_dates_db() -> list[date]:
-    """All FWI dates available in the blob table (sorted ascending). DB-backed replacement for FR.FWI.available_fwi_dates, which reads INPUT/FWI."""
+    """All FWI dates available in the blob table (sorted ascending)."""
     with _pg_connect() as conn, conn.cursor() as cur:
         cur.execute(
             "SELECT DISTINCT fdate FROM fwi_files "
@@ -818,37 +761,32 @@ def available_fwi_dates_db() -> list[date]:
 
 
 def available_dynamic_fwi_dates_db() -> list[date]:
-    """Dates satisfying FWI spin-up plus fresh common Sentinel B4/B8 inputs."""
+    """Fire-season dates with all dynamic inputs: FWI spin-up, a common Sentinel B4/B8/B11 capture and an LST capture, each within its age limit."""
     sentinel_age = int(os.environ.get("STORCITO_MAX_SENTINEL_AGE_DAYS", "14"))
-    if sentinel_age < 0:
+    lst_age = int(os.environ.get("STORCITO_MAX_LST_AGE_DAYS", "3"))
+    if sentinel_age < 0 or lst_age < 0:
         raise ValueError("dynamic source age limits must be non-negative")
     with _pg_connect() as conn, conn.cursor() as cur:
         cur.execute(
-            """WITH dates AS ( SELECT DISTINCT fdate FROM fwi_files WHERE fdate IS NOT NULL ), eligible AS ( SELECT d.fdate FROM dates d WHERE EXTRACT(MONTH FROM d.fdate) BETWEEN 5 AND 10 AND (SELECT count(DISTINCT f.fdate) FROM fwi_files f WHERE f.fdate BETWEEN (make_date(EXTRACT(YEAR FROM d.fdate)::int, 3, 1) - 1) AND d.fdate) = d.fdate - make_date(EXTRACT(YEAR FROM d.fdate)::int, 3, 1) + 2 ) SELECT e.fdate FROM eligible e WHERE EXISTS ( SELECT 1 FROM sentinel_b4_ts b4 WHERE b4.capture_date BETWEEN e.fdate - %s AND e.fdate AND EXISTS (SELECT 1 FROM sentinel_b8_ts b8 WHERE b8.capture_date = b4.capture_date) ) ORDER BY e.fdate""",
-            (sentinel_age,),
+            "SELECT to_regclass('public.sentinel_b11_ts') IS NOT NULL "
+            "AND to_regclass('public.lst_ts') IS NOT NULL"
+        )
+        if not cur.fetchone()[0]:
+            return []
+        cur.execute(
+            """WITH dates AS ( SELECT DISTINCT fdate FROM fwi_files WHERE fdate IS NOT NULL ), eligible AS ( SELECT d.fdate FROM dates d WHERE EXTRACT(MONTH FROM d.fdate) BETWEEN %(season_start)s AND %(season_end)s AND (SELECT count(DISTINCT f.fdate) FROM fwi_files f WHERE f.fdate BETWEEN (make_date(EXTRACT(YEAR FROM d.fdate)::int, 3, 1) - 1) AND d.fdate) = d.fdate - make_date(EXTRACT(YEAR FROM d.fdate)::int, 3, 1) + 2 ) SELECT e.fdate FROM eligible e WHERE EXISTS ( SELECT 1 FROM sentinel_b4_ts b4 WHERE b4.capture_date BETWEEN e.fdate - %(sentinel_age)s AND e.fdate AND EXISTS (SELECT 1 FROM sentinel_b8_ts b8 WHERE b8.capture_date = b4.capture_date) AND EXISTS (SELECT 1 FROM sentinel_b11_ts b11 WHERE b11.capture_date = b4.capture_date) ) AND EXISTS ( SELECT 1 FROM lst_ts l WHERE l.capture_date BETWEEN least(e.fdate, current_date) - %(lst_age)s AND least(e.fdate, current_date) ) ORDER BY e.fdate""",
+            {
+                "season_start": FIRE_SEASON_START_MONTH,
+                "season_end": FIRE_SEASON_END_MONTH,
+                "sentinel_age": sentinel_age,
+                "lst_age": lst_age,
+            },
         )
         return [row[0] for row in cur.fetchall()]
 
 
 FIRE_SEASON_START_MONTH = 5
 FIRE_SEASON_END_MONTH = 10
-
-
-def select_hottest_fwi_date(
-    observations: Iterable[tuple[date, float]], year: int
-) -> date:
-    """Select the hottest May-October observation for ``year``. The earliest date wins an exact temperature tie so selection is stable regardless of database or filesystem ordering."""
-    candidates = [
-        (day, float(peak_temp))
-        for day, peak_temp in observations
-        if day.year == year
-        and FIRE_SEASON_START_MONTH <= day.month <= FIRE_SEASON_END_MONTH
-    ]
-    if not candidates:
-        raise LookupError(
-            f"No eligible FWI day is available from May 1 through October 31, {year}."
-        )
-    return min(candidates, key=lambda item: (-item[1], item[0]))[0]
 
 
 def highest_temperature_fwi_date_for_year(year: int) -> date:
@@ -888,7 +826,7 @@ _HIST_SCENE_PAD_PX = 8
 
 
 def _hist_vector_clip(clip_geom: BaseGeometry, clip_geom_crs: str) -> BaseGeometry:
-    """Grow the AOI by FR.FHIST's perimeter buffer, in a metric CRS. Buffering WGS84 degrees would be anisotropic and wrong by a factor of ~1.35 at Galicia's latitude, so the geometry is projected to ENGINE_VECTOR_SRS, buffered in metres, and returned in WGS84 for the cutline."""
+    """Grow the AOI by FR.FHIST's perimeter buffer, in a metric CRS."""
     from rasterio.warp import transform_geom
     from shapely.geometry import mapping as _mapping, shape as _shape
 
@@ -898,7 +836,7 @@ def _hist_vector_clip(clip_geom: BaseGeometry, clip_geom_crs: str) -> BaseGeomet
 
 
 def _hist_target_grid(reference, clip_geom: BaseGeometry, clip_geom_crs: str) -> dict:
-    """One grid for a year's scene quartet, snapped to ``reference``'s pixels. Snapping to the reference means an aligned source can be window-read with no resampling, and every band of the year lands on a byte-identical grid -- which FR.FHIST requires (it raises on mismatched PRE/POST B8A/B12 grids)."""
+    """One grid for a year's scene quartet, snapped to ``reference``'s pixels."""
     from rasterio.warp import transform_bounds
     from rasterio.windows import Window
 
@@ -958,8 +896,7 @@ def _read_on_grid(source, grid):
         origin_x, origin_y = grid["transform"].c, grid["transform"].f
         col_off = round((origin_x - source.transform.c) / source.transform.a)
         row_off = round((origin_y - source.transform.f) / source.transform.e)
-        # Force the grid's own extent: boundless fills anything the source does
-        # not cover, so differing source extents still yield one common grid.
+        # Force the grid's own extent: boundless fills anything the source does not cover, so differing source extents still yield one common grid.
         window = Window(col_off, row_off, grid["width"], grid["height"])
         return source.read(1, window=window, boundless=True, fill_value=fill)
 
@@ -984,7 +921,7 @@ def _write_hist_quartet(
     clip_geom: BaseGeometry | None,
     clip_geom_crs: str,
 ) -> list[str]:
-    """Materialise one year's PRE/POST B8A/B12 scenes, cropped to the AOI. With no ``clip_geom`` the stored bytes are written verbatim, as before. Otherwise every scene of the year is placed on one shared grid so FR.FHIST's grid-equality check passes."""
+    """Materialise one year's PRE/POST B8A/B12 scenes, cropped to the AOI."""
     from contextlib import ExitStack
 
     import rasterio
@@ -1042,7 +979,7 @@ def reconstruct_hist(
     clip_geom_crs: str = "EPSG:4326",
     target_date=None,
 ) -> dict[str, object]:
-    """Rebuild the HIST/ folder that FR.FHIST.fire_history reads, entirely from DB. Two parts: * Historico_incendios/hist_<year>.shp -- exported from the `hist` PostGIS table, split back into one shapefile per year, clipped to the AOI plus FR.FHIST's 660 m perimeter halo. * PRE_FIRE/ and POST_FIRE/ Sentinel-2 scenes -- read from the `hist_scenes` blob table (their filenames encode date+band, which FR.FHIST parses, so they are stored as blobs rather than as rasters). Without ``clip_geom`` the stored bytes are written verbatim; with one, each year's PRE/POST B8A/B12 quartet is cropped onto a single shared grid, which is what keeps a small-AOI request from materialising several GB of whole-region imagery."""
+    """Rebuild the HIST/ folder that FR.FHIST.fire_history reads, entirely from DB."""
     dest_hist_dir = Path(dest_hist_dir)
     years_dir = dest_hist_dir / "Historico_incendios"
     years_dir.mkdir(parents=True, exist_ok=True)
@@ -1125,11 +1062,12 @@ def reconstruct_hist(
     }
 
 
-# --------------------------------------------------------------------------- Per-engine reconstruction plan --------------------------------------------------------------------------- Each entry: (kind, table, relative destination path under INPUT/)
+# --------------------------------------------------------------------------- Per-engine reconstruction plan ---------------------------------------------------------------------------
+# Each entry: (kind, table, relative destination path under INPUT/)
 _RASTER = "raster"
 _VECTOR = "vector"
 
-# The whole-region engines work in a projected (metric) CRS -- FR.infra computes pixel counts as extent/25 m and FR.cropped reprojects to EPSG:32629. The stored rasters are geographic (dtm/s2_* = 4326) or a different projection (fuels = 25830), so reconstructed rasters are reprojected to this CRS for the engine.
+# The whole-region engines work in a projected (metric) CRS -- FR.infra computes pixel counts as extent/25 m and FR.cropped reprojects to EPSG:32629.
 ENGINE_RASTER_SRS = "EPSG:32629"
 
 ENGINE_VECTOR_SRS = "EPSG:32629"
@@ -1202,6 +1140,7 @@ def reconstruct_temporal_inputs(
     layer_dates: dict[str, str] = {}
     layer_date_details: dict[str, dict[str, object]] = {}
     skipped: dict[str, str] = {}
+    gap_only: list[str] = []
     resolutions: dict[str, float] = {}
     if sentinel_bands is not None:
         sentinel_bands = tuple(sorted(set(sentinel_bands)))
@@ -1226,7 +1165,6 @@ def reconstruct_temporal_inputs(
             print(f"[reconstruct] temporal {target_date}: exporting lst", flush=True)
             _, capture = export_ts_raster(
                 TEMPORAL_TS_TABLES["lst"],
-                "lst",
                 lst_reference_date(target_date),
                 lst_path,
                 clip_geom=clip_geom,
@@ -1236,13 +1174,26 @@ def reconstruct_temporal_inputs(
                 max_age_days=lst_age,
             )
             if not _raster_has_values_in_range(lst_path, 220.0, 340.0):
-                raise LookupError("available LST captures contain no valid AOI pixels")
+                # Capture exists, area cloudy
+                gap_only.append("lst")
+                layer_date_details["lst"] = {
+                    "primary": capture,
+                    "contributors": _raster_source_dates(lst_path, capture),
+                    "selection": "newest valid pixel on or before assessment date",
+                    "status": "no valid pixels in area",
+                    "used_in_risk": False,
+                }
+                raise LookupError(
+                    f"LST capture {capture} contains no valid AOI pixels"
+                )
             produced["LST/LST.tiff"] = str(lst_path)
             layer_dates["lst"] = capture
             layer_date_details["lst"] = {
                 "primary": capture,
                 "contributors": _raster_source_dates(lst_path, capture),
                 "selection": "newest valid pixel on or before assessment date",
+                "status": "used",
+                "used_in_risk": True,
             }
             resolution = _raster_resolution_m(lst_path)
             if resolution is not None:
@@ -1332,6 +1283,7 @@ def reconstruct_temporal_inputs(
         "layer_dates": layer_dates,
         "layer_date_details": layer_date_details,
         "skipped_layers": skipped,
+        "gap_only_layers": gap_only,
         "layer_resolutions_m": resolutions,
         "sentinel_nominal_resolution_m": (
             20
@@ -1340,10 +1292,77 @@ def reconstruct_temporal_inputs(
         ),
     }
 
-# PostgreSQL lowercases identifiers on import, but the engine modules expect the original shapefile column casing. Re-alias on export (the SELECT must include the geometry column so OGR carries it through).
+# PostgreSQL lowercases identifiers on import, but the engine modules expect the original shapefile column casing.
 _VECTOR_SELECT_SQL: dict[str, str] = {
     "iuf": 'SELECT geom, code_18 AS "Code_18" FROM iuf',
 }
+
+# Vehicle roads only
+DEFAULT_ROAD_CLASSES = (
+    "motorway", "trunk", "primary", "secondary", "tertiary",
+    "unclassified", "residential", "living_street",
+    "motorway_link", "trunk_link", "primary_link", "secondary_link",
+    "tertiary_link",
+)
+DEFAULT_RAIL_CLASSES = ("rail",)
+
+
+def _class_list(env_name: str, default: tuple[str, ...]) -> tuple[str, ...]:
+    raw = os.environ.get(env_name, "").strip().lower()
+    if not raw:
+        return default
+    if raw == "none":
+        return ()
+    values = tuple(part.strip() for part in raw.split(",") if part.strip())
+    for value in values:
+        if not re.fullmatch(r"[a-z_]+", value):
+            raise ValueError(f"{env_name} contains an invalid OSM class: {value!r}")
+    return values
+
+
+def road_classes() -> tuple[str, ...]:
+    """OSM highway classes scored as roads; ``all`` keeps every line, ``none`` drops them."""
+    return _class_list("FFRM_ROAD_CLASSES", DEFAULT_ROAD_CLASSES)
+
+
+def rail_classes() -> tuple[str, ...]:
+    return _class_list("FFRM_RAIL_CLASSES", DEFAULT_RAIL_CLASSES)
+
+
+def _infra_columns() -> set[str]:
+    with _pg_connect() as conn, conn.cursor() as cur:
+        cur.execute(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_schema = 'public' AND table_name = 'infra'"
+        )
+        return {row[0] for row in cur.fetchall()}
+
+
+def infra_select_sql(columns: set[str] | None = None) -> str | None:
+    """Road filter for the infra export; None exports the whole table."""
+    roads = road_classes()
+    if roads == ("all",):
+        return None
+    columns = _infra_columns() if columns is None else columns
+    if "highway" not in columns:
+        log_event("RECONSTRUCT", "ROAD_FILTER_SKIPPED", reason="infra has no highway column")
+        return None
+    quoted = lambda values: ", ".join(f"'{value}'" for value in values)
+    clauses = []
+    if roads:
+        clauses.append(f"highway IN ({quoted(roads)})")
+    rails = rail_classes()
+    if rails and "railway" in columns:
+        clauses.append(f"railway IN ({quoted(rails)})")
+    if not clauses:
+        raise ValueError("FFRM_ROAD_CLASSES and FFRM_RAIL_CLASSES select no features")
+    return "SELECT geom FROM infra WHERE " + " OR ".join(clauses)
+
+
+def _vector_select_sql(table: str) -> str | None:
+    if table == "infra":
+        return infra_select_sql()
+    return _VECTOR_SELECT_SQL.get(table)
 
 
 _COMMON_PLAN: list[tuple[str, str, str]] = [
@@ -1387,7 +1406,7 @@ def reconstruct_inputs(
     clip_geom: BaseGeometry | None = None,
     clip_geom_crs: str = "EPSG:4326",
 ) -> dict[str, object]:
-    """Materialise the engine-expected INPUT/ tree from PostGIS (+ FWI copy). Returns a dict with the produced file paths keyed by their INPUT-relative path, plus the list of FWI files copied."""
+    """Materialise the engine-expected INPUT/ tree from PostGIS (+ FWI copy)."""
     if engine not in _ENGINE_PLANS:
         raise ValueError(f"Unknown engine '{engine}'. Expected one of {sorted(_ENGINE_PLANS)}.")
 
@@ -1446,6 +1465,15 @@ def reconstruct_inputs(
                 layer="clcplus_2023",
                 fallback="CORINE CLC2018 vector",
             )
+    from FR.IUF import settlement_source
+
+    if settlement_source() == "corine+buildings":
+        if not _relation_exists("buildings"):
+            raise LookupError(
+                "FFRM_SETTLEMENT_SOURCE=corine+buildings needs the buildings table; "
+                "run `make buildings` first"
+            )
+        _plan.append((_VECTOR, "buildings", "BUILDINGS/buildings.shp"))
     for _n, (kind, table, rel) in enumerate(_plan, start=1):
         print(f"[reconstruct] {_n:>2}/{len(_plan)} exporting {table} -> {rel}", flush=True)
         dest = dest_input_dir / rel
@@ -1485,7 +1513,7 @@ def reconstruct_inputs(
                                     src_nodata=nodata, dst_nodata=nodata)
             else:
                 export_vector_table(table, dest, clip_geom=clip_geom, clip_geom_crs=clip_geom_crs,
-                                    t_srs=ENGINE_VECTOR_SRS, select_sql=_VECTOR_SELECT_SQL.get(table))
+                                    t_srs=ENGINE_VECTOR_SRS, select_sql=_vector_select_sql(table))
         produced[rel] = str(dest)
 
     # Historical fire (both engines): yearly perimeters from the `hist` table plus the on-disk PRE_FIRE / POST_FIRE Sentinel scenes.
@@ -1504,6 +1532,7 @@ def reconstruct_inputs(
         "layer_dates": temporal["layer_dates"],
         "layer_date_details": temporal["layer_date_details"],
         "skipped_layers": temporal["skipped_layers"],
+        "gap_only_layers": temporal["gap_only_layers"],
         "layer_resolutions_m": temporal["layer_resolutions_m"],
         "sentinel_nominal_resolution_m": temporal["sentinel_nominal_resolution_m"],
     }

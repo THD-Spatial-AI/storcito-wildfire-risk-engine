@@ -1,11 +1,9 @@
 """Available dates and data-coverage endpoints."""
 from __future__ import annotations
 
-import os
-
 from fastapi import APIRouter, HTTPException
 
-from FR.db_reconstruct import available_dynamic_fwi_dates_db, available_fwi_dates_db, highest_temperature_fwi_dates_db
+from FR.db_reconstruct import available_dynamic_fwi_dates_db, highest_temperature_fwi_dates_db
 
 from app.config import MODEL_VERSION
 from app.services.coverage import available_data_coverage_geojson
@@ -22,46 +20,9 @@ def available_static_dates():
 
 @router.get("/available-dynamic-dates")
 def available_dynamic_dates():
+    # Stored days only; no forecast days
     dates = available_dynamic_fwi_dates_db()
-    forecast: list[str] = []
-    if dates:
-        from datetime import timedelta
-
-        from FR.db_reconstruct import (
-            _pg_connect,
-            FIRE_SEASON_END_MONTH,
-            FIRE_SEASON_START_MONTH,
-            _common_ts_date,
-        )
-
-        newest = dates[-1]
-        # Only days beyond the FWI archive are forecasts; a fresh synchronized
-        # Sentinel B4/B8 capture is still required for the default NDVI input.
-        with _pg_connect() as conn, conn.cursor() as cur:
-            cur.execute("SELECT max(fdate) FROM fwi_files")
-            newest_fwi = cur.fetchone()[0]
-        if newest_fwi is None or newest < newest_fwi:
-            return {"dates": [day.isoformat() for day in dates], "forecast_dates": []}
-        sentinel_age = int(
-            os.environ.get("STORCITO_MAX_SENTINEL_AGE_DAYS", "14")
-        )
-        for offset in (1, 2):
-            day = newest + timedelta(days=offset)
-            if not FIRE_SEASON_START_MONTH <= day.month <= FIRE_SEASON_END_MONTH:
-                continue
-            try:
-                if _common_ts_date(
-                    ("sentinel_b4_ts", "sentinel_b8_ts"),
-                    day,
-                    max_age_days=sentinel_age,
-                ):
-                    forecast.append(day.isoformat())
-            except LookupError:
-                break
-    return {
-        "dates": [day.isoformat() for day in dates] + forecast,
-        "forecast_dates": forecast,
-    }
+    return {"dates": [day.isoformat() for day in dates], "forecast_dates": []}
 
 
 @router.get("/available-data-coverage")

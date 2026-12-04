@@ -16,28 +16,51 @@ from shapely.geometry.base import BaseGeometry
 from FR.aoi import reproject_geometry
 from FR.processing_log import log_array_stats, log_event, logged_step
 
-PUBLISHED_SETTLEMENT_DISTANCE_BOUNDS_M = (500, 1000, 1500, 2000)
-
-
 def _road_preselected_clc(clc: gpd.GeoDataFrame, roads: gpd.GeoDataFrame,
                           buffer_m: float) -> gpd.GeoDataFrame:
-    """Original regional selection: keep whole CLC polygons touching a road buffer.
-
-    Both inputs must be in the projected metre-based engine CRS. This selects
-    polygons; it does not clip their geometry to the road buffer.
-    """
+    """Original regional selection: keep whole CLC polygons touching a road buffer."""
     if clc.empty or roads.empty:
         return clc.iloc[:0].copy()
     road_zone = roads.buffer(buffer_m).union_all()
     return clc[clc.intersects(road_zone)].copy()
 
 
-def classify_settlement_distance_risk(distance_m: np.ndarray) -> np.ndarray:
-    """Apply the published Galicia settlement-distance classes."""
-    result = np.ones(np.shape(distance_m), dtype="uint8")
-    for radius, risk in ((2000, 2), (1500, 3), (1000, 4), (500, 5)):
-        result[np.asarray(distance_m) <= radius] = risk
-    return result
+SETTLEMENT_SOURCES = ("corine", "corine+buildings")
+
+
+def settlement_source() -> str:
+    """``corine`` (default) or ``corine+buildings`` (adds OSM building points)."""
+    source = os.environ.get("FFRM_SETTLEMENT_SOURCE", "corine").strip().lower() or "corine"
+    if source not in SETTLEMENT_SOURCES:
+        raise ValueError(
+            "FFRM_SETTLEMENT_SOURCE must be one of: " + ", ".join(SETTLEMENT_SOURCES)
+        )
+    return source
+
+
+def near_buildings_mask(buildings_path, transform, shape, distance_m: float) -> np.ndarray:
+    """Cells within ``distance_m`` of a building, on the given grid."""
+    from scipy.ndimage import distance_transform_edt
+
+    buildings = gpd.read_file(buildings_path)
+    if buildings.empty:
+        return np.zeros(shape, dtype=bool)
+    buildings = buildings.to_crs(epsg=32629)
+    buildings = buildings[buildings.geometry.notna() & ~buildings.geometry.is_empty]
+    if buildings.empty:
+        return np.zeros(shape, dtype=bool)
+    built = rasterize(
+        ((geom, 1) for geom in buildings.geometry),
+        out_shape=shape, transform=transform, fill=0, dtype=rasterio.uint8,
+        all_touched=True,
+    )
+    if not built.any():
+        return np.zeros(shape, dtype=bool)
+    distance = distance_transform_edt(
+        built == 0, sampling=(abs(transform.e), abs(transform.a))
+    )
+    return distance <= distance_m
+
 
 @logged_step("SETTLEMENT", "classify-settlement-distance")
 def wui(input_road, input_clc, file_name:str='IUF_Risk_Map',
@@ -51,14 +74,10 @@ def wui(input_road, input_clc, file_name:str='IUF_Risk_Map',
         road_buffer_m: float | None = None,
         urban_outer_buffer_m: float | None = None,
         urban_inner_buffer_m: float | None = None,
-        use_reference_grid: bool | None = None)->None:
+        use_reference_grid: bool | None = None,
+        buildings_path: str | Path | None = None)->None:
     
-    """Score vegetation in contact with CLC artificial-surface buffers.
-
-    Regional mode uses the upstream 2 km road preselection and 400 m urban
-    envelope. Finca retains its 200 m road / 40 m urban defaults. Scores are
-    assigned by vegetation class, not distance from settlements.
-    """
+    """Score vegetation in contact with CLC artificial-surface buffers."""
 
     profile = (risk_profile or "regional").strip().lower()
     if profile not in {"regional", "finca"}:
@@ -155,24 +174,31 @@ def wui(input_road, input_clc, file_name:str='IUF_Risk_Map',
     if len(poligonos) == 0:
         print("No se encontraron intersecciones.")
         return _save_empty_result()
+
+    # Optional building detail
+    building_near = None
+    if buildings_path is not None and profile == "regional":
+        building_near = near_buildings_mask(
+            buildings_path, transform, (y_res, x_res), urban_outer_buffer
+        )
+        if not building_near.any():
+            building_near = None
     
     # Phase I: Filtrar código < 200 y >= 100
     pol1 = poligonos[(poligonos['Code_18'] >= 100) & (poligonos['Code_18'] < 200)]
     print("Filtered polygons (phase I):", len(pol1))
-    if len(pol1) == 0:
+    if len(pol1) == 0 and building_near is None:
         return _save_empty_result()
     
-    # Both upstream profiles used only the outer envelope, without subtracting
-    # the documented inner buffer (regional 50 m / finca 5 m).
+    # Both upstream profiles used only the outer envelope, without subtracting the documented inner buffer (regional 50 m / finca 5 m).
   
-    bf_outer = pol1.buffer(urban_outer_buffer).union_all()
-    _bf_inner = pol1.buffer(urban_inner_buffer).union_all()
-    IUF_mask_geom = bf_outer 
+    IUF_mask_geom = pol1.buffer(urban_outer_buffer).union_all() if len(pol1) else None
 
     # Phase II: Filtrar código >= 200 y < 325, o == 333 + intersección en una pasada
-    mask_condition=(((poligonos['Code_18'] < 325) & (poligonos['Code_18'] >= 200)) | 
-                    (poligonos['Code_18'] == 333)) & \
-                    (poligonos.intersects(IUF_mask_geom))
+    mask_condition = (((poligonos['Code_18'] < 325) & (poligonos['Code_18'] >= 200)) |
+                      (poligonos['Code_18'] == 333))
+    if building_near is None:
+        mask_condition &= poligonos.intersects(IUF_mask_geom)
     
     pol2_sel = poligonos[mask_condition].copy()
     print("Filtered and intersected polygons (phase II):", len(pol2_sel))
@@ -209,9 +235,20 @@ def wui(input_road, input_clc, file_name:str='IUF_Risk_Map',
 
     if profile == "regional":
         # Keep the reference grid even when the envelope falls outside it.
-        # Zero means no WUI contribution, not a missing predictor.
-        inside = geometry_mask([IUF_mask_geom], out_shape=(y_res, x_res),
-                               transform=transform, invert=True)
+        if IUF_mask_geom is not None and not IUF_mask_geom.is_empty:
+            inside = geometry_mask([IUF_mask_geom], out_shape=(y_res, x_res),
+                                   transform=transform, invert=True)
+        else:
+            inside = np.zeros((y_res, x_res), dtype=bool)
+        corine_share = float(inside.mean())
+        if building_near is not None:
+            inside |= building_near
+        # Saturation check
+        log_event(
+            "SETTLEMENT", "ENVELOPE",
+            source="corine+buildings" if building_near is not None else "corine",
+            corine_share=corine_share, envelope_share=float(inside.mean()),
+        )
         raster_data[~inside] = 0
         log_array_stats("SETTLEMENT", "vegetation-contact-risk", raster_data)
         out_meta = dict(driver="GTiff", height=y_res, width=x_res, count=1,
