@@ -20,11 +20,8 @@ from FR.FWI import (
 )
 
 # Backward-compatible name for the bounds used by the published model.
-FINCA_FWI_CLASS_BOUNDS = FWI_CLASS_BOUNDS
-
-
 def convert_station_file_to_csv(input_path, output_csv):
-    """Normalize an uploaded weather-station file to the engine's CSV layout. Excel (.xlsx/.xls) is converted to CSV; an existing CSV is re-written through the same path. The raw cell layout is preserved verbatim (no header collapse, no column reordering) so the two-row header and column positions stay exactly as ``f_w_index_excel`` expects. Returns the output CSV path."""
+    """Normalize an uploaded weather-station file to the engine's CSV layout."""
     ext = os.path.splitext(str(input_path))[1].lower()
     # Uploaded files are stored without an extension, so fall back to sniffing the content: .xlsx/.xls are ZIP/OLE containers, everything else is CSV.
     if ext not in (".xlsx", ".xls", ".csv", ".txt"):
@@ -91,13 +88,7 @@ def f_w_index_excel(
     class_bounds=None,
     classification_scheme: str = FWI_DEFAULT_CLASSIFICATION,
 ):
-    """Calculate FWI from a weather-station Excel/CSV file.
-
-    The default classification reproduces the published Galicia STORCITO
-    model. ``classification_scheme`` can instead select the current Galicia
-    IRDI or the documented five-class EFFIS compression. ``class_bounds`` is
-    retained only for explicit custom integrations.
-    """
+    """Calculate FWI from a weather-station Excel/CSV file."""
 
     classification_key, classification = resolve_fwi_classification(
         classification_scheme

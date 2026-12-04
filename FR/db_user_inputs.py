@@ -1,4 +1,4 @@
-"""DB-backed storage for user-supplied engine inputs. Uploaded DTMs and weather-station files are small in number but need to survive container restarts and be reusable across runs. Store the original DTM GeoTIFF bytes plus spatial metadata, and store station data after normalising it to the CSV layout expected by the FWI station engine."""
+"""DB-backed storage for user-supplied engine inputs."""
 from __future__ import annotations
 
 import json
@@ -453,12 +453,3 @@ def materialize_user_input(
         _log(f"materialized stored {kind} from {USER_INPUT_TABLE} -> {dest_path}")
     return dest_path
 
-
-def list_user_inputs(user_id: str, model_id: str) -> list[dict[str, Any]]:
-    with _connect() as conn, conn.cursor() as cur:
-        _ensure_schema(cur)
-        cur.execute(
-            """SELECT kind, filename, source_filename, nbytes, raster_srid, ST_AsGeoJSON(footprint), metadata, updated_at FROM public.user_input_files WHERE user_id = %s AND model_id = %s ORDER BY kind""",
-            (user_id, model_id),
-        )
-        return [_row_to_metadata(row) for row in cur.fetchall()]
